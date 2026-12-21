@@ -23,6 +23,7 @@ module uart_rx #(
     input logic rx_bit_i,
 
     // Configuration
+    input  logic        rx_en,
     input  logic        os_sl_i,
     input  logic        parity_en_i,
     input  logic        parity_odd_i,
@@ -30,26 +31,28 @@ module uart_rx #(
     // Status flag
     output logic overrun_o,
     output logic rx_busy_o,
-    output logic parity_error,
-    output logic framing_error
+    output logic parity_error_o,
+    output logic framing_error_o
 );
 ```
 ### Requirement
-Transmission
-- RX receive `WIDTH` data bit, LSB first.
+Reception
+- RX receive `WIDTH` data bits, LSB first.
 - Two-FF synchronizer for `rx_bit_i` to account for asynchronous timing in RX and other device TX's clock. As a TX's data sent near RX clock can cause metastability.
 - Recognize a transmission based on a synchronized RX input transition from HIGH to LOW.
 - Validate the START bit by checking that the RX input remains LOW at the START-bit midpoint. Discard false START conditions.
 - Sample in the middle of the bit cycle.
-- Support 13× and 16× oversampling using `bclk_tick_i`.
+- `os_sl_i = 0`: 16x oversampling. `os_sl_i = 1`: 13x oversampling.
+- The oversampling counter advances only when `bclk_tick_i` is HIGH.
 - Finnish the transmission by recognizing the STOP bit. Afterward, the data is transferred to FIFO.
+- Support back-to-back frames without additional idle bits.
+- Ignore incoming frames when `rx_en` is LOW.
+- Configuration signals shall remain stable during reception.
 
 Error checking
 - If `parity_en_i`, compare the parity bit with the data received. Rise `parity_error` if the comparison is incorrect.
 - `framing_error` is high when the STOP bit returns LOW.
-- Both flags are one cycle pulse
+- Both flags are one cycle pulse.
 - If `parity_error || framing_error` occur, the data is dropped.
+- When overrun occurs, discard the newly received frame and preserve the previous pending data.
 
-### Done when
-- [ ] lint produces no error
-- [ ] UVM testing for tx, covering tests for parity, oversampling, normal functionality and edge cases.

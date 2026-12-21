@@ -1,0 +1,15 @@
+# Simulation
+__pycache__/
+*.pyc
+sim_build/
+*.vcd
+*.fst
+results.xml
+
+# Synthesis
+build/
+
+# Environment
+.venv/
+.vscode/
+

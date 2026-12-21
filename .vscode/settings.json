@@ -1,0 +1,5 @@
+{
+    "verilog.linting.linter": "xvlog",
+    "verilog.linting.path": "/home/dungtm/tools/2026.2/Vivado/bin",
+    "verilog.linting.xvlog.arguments": "-sv -L uvm"
+}

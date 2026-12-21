@@ -1,0 +1,33 @@
+IMAGE ?= openroad/orfs@sha256:be763830d3406db4fcf8510811ce9622219f214133763907b11547419ab2e3cd
+
+dir_i2s  := I2S
+dir_uart := UART
+dir_fifo := FIFO
+
+ip     := $(firstword $(MAKECMDGOALS))
+stage  := $(or $(word 2,$(MAKECMDGOALS)),all)
+stages := all synth floorplan place cts route finish drc
+
+.PHONY: help
+help:
+	@echo "make -f Makefile.syn <ip> [stage]"
+	@echo "Stages: $(stages)"
+
+
+IP_DIR := $(abspath ../IP/$(dir_$(ip)))
+
+.PHONY: clean
+clean:
+	rm -rf ../IP/*/synthesis/build
+
+.PHONY: $(ip) $(stages)
+$(stages):
+	@:
+
+$(ip): $(IP_DIR)/synthesis/config.mk $(IP_DIR)/synthesis/constraint.sdc
+	docker run --rm --user "$$(id -u):$$(id -g)" \
+	    --mount "type=bind,source=$(IP_DIR),target=/work" \
+	    -w /OpenROAD-flow-scripts/flow $(IMAGE) \
+	    make DESIGN_CONFIG=/work/synthesis/config.mk \
+	         WORK_HOME=/work/synthesis/build $(stage)
+
