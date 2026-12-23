@@ -1,7 +1,9 @@
 # UART Transmitter
 
 ## Transmitter 
-UART's TX with support for parity and oversampling mode.
+- UART's TX with support for parity and oversampling mode.
+- Reference: [PULP OBI UART](https://github.com/pulp-platform/obi_peripherals/tree/main/obi_uart)
+
 
 ### Interface
 
