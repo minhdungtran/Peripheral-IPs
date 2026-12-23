@@ -1,140 +1,127 @@
-module uart_tx #(
-    parameter WIDTH = 8
+module uart_tx 
+    import uart_pkg::*;
+#(
+    parameter uart_config_t CFG = UART_CONFIG_DEFAULT
 )(
     input logic clk_i,
-    input logic rst_i,
+    input logic rst_ni,
 
-    // FIFO interface
-    input  logic [WIDTH-1:0] f2tx_data_i,
-    input  logic             f2tx_valid_i,
-    output logic             tx_busy_o,
+    input  logic [CFG.DATA_WIDTH-1:0] data_i,
+    input  logic                      valid_i,
+    output logic                      tx_ready_o,
+    output logic                      tx_bit_o,
+
  
-    // Baud generator
+    // clk generator
     input logic bclk_tick_i,
-
-    // UART interface
-    output logic tx_bit_o,
 
     // Configuration
     input  logic        tx_en,
-    input  logic        os_sl_i,
     input  logic        parity_en_i,
     input  logic        parity_odd_i
 );
 
-localparam  BIT_IDX_D = (WIDTH) > 1 ? $clog2(WIDTH) : 1 ;
-typedef enum logic [2:0] {
-    IDLE, WAIT_START, SHIFT, PARITY, STOP
-} state_t;
+tx_state_t tx_state;
 
-state_t state;
+//----------------------------------------------
+// Hanshake logic
+//----------------------------------------------
+logic data_accepted;
+logic can_load;
+logic [CFG.DATA_WIDTH-1:0] tx_data_r;
+assign can_load = ((tx_state == TX_IDLE ) || tx_state == TX_STOP);
+assign data_accepted = tx_ready_o && valid_i;
+assign tx_ready_o = can_load &&  bclk_tick_i & tx_en;
 
-// Baud divisor logic 
-logic[4:0] baud_divisor;
-assign baud_divisor = os_sl_i ? 13 : 16;
+always_ff @(posedge clk_i) begin
+    if (!rst_ni) begin
+        tx_data_r   <= '0;
+    end else begin
+        if (data_accepted) begin
+            tx_data_r  <= data_i;
+        end
+    end
+end
 
-logic [4:0] baud_cnt_r;
 
-logic baud_division;
-assign baud_division = bclk_tick_i && ((state == SHIFT) || (state == PARITY) || (state == STOP));
-
-logic bit_end;
-assign bit_end = baud_division && (baud_cnt_r == 0);
-
-// Transmission 
-logic [WIDTH-1:0] tx_data_r;
-logic [$clog2(WIDTH+1)-1:0] bit_cnt;
-
-logic tx_bit_r;
-assign tx_bit_o = tx_bit_r;
-
-logic tx_busy_r;
-assign tx_busy_o = tx_busy_r;
-
-// Parity
+//----------------------------------------------
+// Output bit logic
+//----------------------------------------------
 logic parity_bit;
 assign parity_bit = ^(tx_data_r) ^ parity_odd_i;
+logic tx_bit_d;
 
-always_ff @(posedge clk_i ) begin
-    if (rst_i) begin
-        tx_data_r <= 0;
-        tx_bit_r <= 1;
-        baud_cnt_r <= baud_divisor - 1;
-        bit_cnt <= 0;
-        tx_busy_r <= 0;
-        state <= IDLE;
-    end
-    else begin
+always_comb begin
+    case (tx_state)
+        TX_IDLE   : tx_bit_d = 1'b1;
+        TX_START  : tx_bit_d = 1'b0;
+        TX_DATA   : tx_bit_d = tx_data_r[FINAL_IDX - bit_cnt];
+        TX_PARITY : tx_bit_d = parity_bit;
+        TX_STOP   : tx_bit_d = 1'b1;
+        default: tx_bit_d = 1'b1;
+    endcase
+end
 
-        if (baud_division) begin
-            if (baud_cnt_r > 0) begin
-                baud_cnt_r <= baud_cnt_r -1;
-            end
-            else begin
-                baud_cnt_r <= baud_divisor - 1;
+localparam DATA_BIT_W = $clog2(CFG.DATA_WIDTH);
+localparam logic [DATA_BIT_W-1:0] FINAL_IDX = DATA_BIT_W'(CFG.DATA_WIDTH - 1);
+logic [DATA_BIT_W-1:0] bit_cnt;
 
-            end
+always_ff @(posedge clk_i) begin
+    if (!rst_ni) begin
+        tx_bit_o <= 1'b1;
+        bit_cnt  <= FINAL_IDX;
+    end 
+
+    else begin 
+        tx_bit_o <= tx_bit_d;
+
+        if ((tx_state == TX_DATA) && bclk_tick_i)  begin
+            bit_cnt <= (bit_cnt > '0) ? bit_cnt - 1'b1 : FINAL_IDX;
         end
+    end
+end
+                
+//----------------------------------------------
+// FSM logic
+//----------------------------------------------
 
-        case(state) 
-            IDLE: begin
-                tx_bit_r <= 1;
-                if (f2tx_valid_i && !tx_busy_o && tx_en) begin
-                    tx_data_r <= f2tx_data_i;
-                    tx_busy_r <= 1;
-                    state <= WAIT_START;
-                end 
-            end
+always_ff @(posedge clk_i) begin
+    if (!rst_ni) begin
+        tx_state <= TX_IDLE;
+    end
 
-            WAIT_START: begin
-                if (bclk_tick_i) begin
-                    baud_cnt_r <= baud_divisor - 1;
-                    tx_bit_r <= 0;
-                    bit_cnt <= 0;
-                    state <= SHIFT;
+    else if (bclk_tick_i) begin
+        case(tx_state) 
+            TX_IDLE, TX_STOP: begin
+                if (data_accepted) begin
+                    tx_state <= TX_START;
+                end else begin
+                    tx_state <= TX_IDLE;
                 end
             end
 
-            SHIFT: begin
-            // divisor logic 
-                if (bit_end) begin
-                    // Shifting logic
-                    if (bit_cnt < WIDTH) begin
-                        tx_bit_r <= tx_data_r[bit_cnt[BIT_IDX_D-1:0]];
-                        bit_cnt <= bit_cnt + 1;
-                    end
-                    else begin
-                        if (parity_en_i) begin 
-                            tx_bit_r <= parity_bit;
-                            state <= PARITY;
-                        end 
-                        else begin
-                            tx_bit_r <= 1;
-                            state <= STOP;
-                        end
+            TX_START: begin
+                tx_state <= TX_DATA;
+            end
+
+            TX_DATA: begin
+                if (bit_cnt == '0) begin
+                    if (parity_en_i) begin 
+                        tx_state <= TX_PARITY;
+                    end else begin
+                        tx_state <= TX_STOP;
                     end
                 end
             end
 
-            PARITY: begin
-                if (bit_end) begin
-                    tx_bit_r <= 1;
-                    state <= STOP;
-                end
-            end
-
-            STOP: begin
-                if (bit_end) begin
-                    tx_busy_r <= 0;
-                    state <= IDLE;
-                end
+            TX_PARITY: begin
+                tx_state <= TX_STOP;
             end
 
             default: begin
-                state <= IDLE;
+                tx_state <= TX_IDLE;
             end
         endcase
     end
 end
 endmodule
-
