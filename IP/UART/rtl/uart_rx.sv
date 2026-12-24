@@ -1,184 +1,188 @@
-module uart_rx #(
-    parameter WIDTH = 8
+module uart_rx 
+    import uart_pkg::*;
+#(
+    parameter uart_config_t CFG = UART_CONFIG_DEFAULT
 )(
     input logic clk_i,
-    input logic rst_i,
+    input logic rst_ni,
 
-    // FIFO interface
-    input  logic             f2rx_ready_i,
-    output logic             rx2f_valid_o,
-    output logic [WIDTH-1:0] rx2f_data_o,
+    input  logic rx_bit_i,
 
-    // Baud generator
-    input logic bclk_tick_i,
+    output logic                      valid_o,
+    output logic [CFG.DATA_WIDTH-1:0] rx_data_o,
+    output logic                      parity_error_o,
+    output logic                      framing_error_o,
 
-    // UART interface
-    input logic rx_bit_i,
+    // Clock generator
+    input logic  os_tick_i,
 
     // Configuration
-    input  logic        rx_en,
-    input  logic        os_sl_i,
-    input  logic        parity_en_i,
-    input  logic        parity_odd_i,
-
-    // Status flag
-    output logic overrun_o,
-    output logic rx_busy_o,
-    output logic parity_error_o,
-    output logic framing_error_o
+    input  logic rx_en,
+    input  os_t  os_i,
+    input  logic parity_en_i,
+    input  logic parity_odd_i
 );
-localparam  BIT_IDX_D = (WIDTH) > 1 ? $clog2(WIDTH) : 1 ;
 
-typedef enum logic [2:0] {
-    IDLE, WAIT_START, SHIFT, PARITY, STOP
-} state_t;
+rx_state_t rx_state;
 
-state_t state;
-// Synchronizer for rx_bit_i
-logic ff_rx_bit_r;
-logic sync_rx_bit_r;
-
-// Start detection
-logic prev_rx_bit_r;
-
-// Baud divisor logic
-logic[4:0] baud_divisor;
-assign baud_divisor = os_sl_i ? 13 : 16;
-
-logic [4:0] baud_cnt_r;
-
-logic baud_division;
-assign baud_division = bclk_tick_i && ((state == WAIT_START) || (state == SHIFT) || (state == PARITY)|| (state == STOP)) ;
-
-logic bit_mid;
-assign bit_mid = baud_division && (baud_cnt_r == (baud_divisor >> 1));
-
-// Transmission
-logic [WIDTH-1:0] shift_data_r;
-logic [$clog2(WIDTH+1)-1:0] bit_cnt;
-
-// Parity check
-logic expected_parity;
-logic parity_error_r;
-assign expected_parity = (^shift_data_r) ^ parity_odd_i;
+//-----------------------------------
+// Synchronization logic
+//-----------------------------------
+logic ff1_rx_bit_q;
+logic ff2_rx_bit_q;
+logic sync_rx_bit;
+assign sync_rx_bit = ff2_rx_bit_q;
 
 always_ff @(posedge clk_i) begin
-    if (rst_i) begin
-        state <= IDLE;
-
-        ff_rx_bit_r <= 1;
-        sync_rx_bit_r <= 1;
-        prev_rx_bit_r <= 1;
-
-        baud_cnt_r <= baud_divisor -1;
-        bit_cnt <= 0;
-        shift_data_r <= 0;
-        parity_error_r <= 0;
-
-        rx2f_valid_o <= 0;
-        rx2f_data_o <= 0;
-
-        rx_busy_o <= 0;
-        overrun_o <= 0;
-        framing_error_o <= 0;
-        parity_error_o <= 0;
+    if (!rst_ni || !rx_en) begin
+        ff1_rx_bit_q <= 1'b0;
+        ff2_rx_bit_q <= 1'b0;
+    end else if (rx_en) begin
+        ff1_rx_bit_q <= rx_bit_i;
+        ff2_rx_bit_q <= ff1_rx_bit_q;
     end
+end
 
-    else begin
-        overrun_o <= 0;
-        framing_error_o <= 0;
-        parity_error_o <= 0;
+//-----------------------------------
+// Local oversampling
+//-----------------------------------
+logic sync_rx_bit_r;
+logic [4:0] os_cnt;
+logic [4:0] os_rate;
+logic sampling_tick;
+logic start_detected;
+assign os_rate = os_decode(os_i);
+assign sampling_tick = (os_cnt == os_rate >> 1) && os_tick_i;
+assign start_detected = (sync_rx_bit_r && !sync_rx_bit) && (rx_state == RX_IDLE) && rx_en;
 
-        ff_rx_bit_r <= rx_bit_i;
-        sync_rx_bit_r <= ff_rx_bit_r;
-        prev_rx_bit_r <= sync_rx_bit_r;
-
-        if (baud_division) begin
-            if (baud_cnt_r > 0) begin
-                baud_cnt_r <= baud_cnt_r -1;
+always_ff @(posedge clk_i) begin
+    if (!rst_ni || !rx_en) begin
+        sync_rx_bit_r <= 1'b0;
+        os_cnt        <= os_rate - 1'b1;
+    end else if (rx_en) begin
+        sync_rx_bit_r <= sync_rx_bit;
+        if (start_detected) begin
+            os_cnt <=  os_rate - 1'b1;
+        end else begin
+            if (os_tick_i) begin
+                os_cnt <= (os_cnt == '0) ? os_rate - 1'b1 : os_cnt - 1'b1;
             end
-            else begin
-                baud_cnt_r <= baud_divisor - 1;
-            end
-        end  
+        end
+    end
+end
 
-        if (rx2f_valid_o && f2rx_ready_i) begin
-            rx2f_valid_o <= 0;
+//-----------------------------------
+// Error checking
+//-----------------------------------
+logic false_start_cond;
+logic expected_parity;
+logic parity_error_cond;
+logic framing_error_cond;
+
+assign expected_parity = (^shift_data_r) ^ parity_odd_i;
+assign parity_error_cond  = (rx_state == RX_PARITY) && (sync_rx_bit != expected_parity);
+assign false_start_cond   = (rx_state == RX_START)  && (sync_rx_bit);
+assign framing_error_cond = (rx_state == RX_STOP)   &&  (!sync_rx_bit);
+
+always_ff @(posedge clk_i) begin
+    if (!rst_ni || !rx_en) begin
+        framing_error_o <= 1'b0;
+        parity_error_o <=  1'b0;
+    end else begin
+        if (rx_state == RX_STOP) begin
+            if (sampling_tick) begin
+                framing_error_o <= framing_error_cond;
+            end
         end
 
-        case (state) 
-            IDLE: begin
-                if (!sync_rx_bit_r && prev_rx_bit_r && rx_en) begin
-                    rx_busy_o <= 1;
-                    parity_error_r <= 0;
-                    baud_cnt_r <= baud_divisor -1;
-                    state <= WAIT_START;
+        if (!parity_en_i || !rx_en) begin
+            parity_error_o <= 1'b0;
+        end else if (rx_state == RX_PARITY) begin
+            parity_error_o <= parity_error_cond;
+        end
+    end
+end
+    
+//-----------------------------------
+// FSM and transmission
+//-----------------------------------
+localparam DATA_BIT_W = $clog2(CFG.DATA_WIDTH);
+localparam logic [DATA_BIT_W-1:0] FINAL_IDX = DATA_BIT_W'(CFG.DATA_WIDTH - 1);
+logic [CFG.DATA_WIDTH-1:0] shift_data_r;
+logic [DATA_BIT_W-1:0] bit_cnt;
+logic valid_d;
+assign valid_d = (rx_state == RX_STOP) && sampling_tick;
+assign rx_data_o = valid_o ? shift_data_r : '0;
+
+always_ff @(posedge clk_i) begin
+    if (!rst_ni || !rx_en) begin
+        shift_data_r    <=   '0;
+        valid_o         <= 1'b0;
+        rx_state <= RX_IDLE;
+    end
+
+    else if (rx_en) begin
+        valid_o <= valid_d;
+
+        case (rx_state) 
+            RX_IDLE: begin
+                if (start_detected) begin
+                    rx_state <= RX_START;
                 end
             end
 
-            WAIT_START: begin
-                if (bit_mid) begin
-                    if (sync_rx_bit_r == 0) begin
-                        shift_data_r <= 0;
-                        bit_cnt <= 0;
-                        state <= SHIFT;
-                    end
-                    else begin
-                        rx_busy_o <= 0;
-                        state <= IDLE;
+            RX_START: begin
+                if (sampling_tick) begin
+                    if (!false_start_cond) begin
+                        bit_cnt      <= '0;
+                        rx_state     <= RX_DATA;
+                    end else begin
+                        rx_state <= RX_IDLE;
                     end
                 end
             end
 
-            SHIFT: begin
-                if (bit_mid) begin
-                    shift_data_r[bit_cnt[BIT_IDX_D-1:0]] <= sync_rx_bit_r;
-                    bit_cnt <= bit_cnt + 1;
-                    if (bit_cnt == WIDTH-1) begin
+            RX_DATA: begin
+                if (sampling_tick) begin
+                    shift_data_r[bit_cnt] <= sync_rx_bit;
+                    bit_cnt               <= bit_cnt + 1'b1;
+
+                    if (bit_cnt == FINAL_IDX) begin
+                        bit_cnt <= '0;
                         if (parity_en_i) begin
-                            state <= PARITY;
+                            rx_state <= RX_PARITY;
                         end
                         else begin
-                            state <= STOP;
+                            rx_state <= RX_STOP;
                         end
                     end
                  end
             end
 
-            PARITY: begin
-                if (bit_mid) begin
-                    if (sync_rx_bit_r != expected_parity) begin
-                        parity_error_o <= 1;
-                        parity_error_r <= 1;
-                    end
-
-                    state <= STOP;
+            RX_PARITY: begin
+                if (sampling_tick) begin
+                    rx_state <= RX_STOP;
                 end
             end
 
-            STOP: begin
-                if (bit_mid) begin
-                    rx_busy_o <= 0;
-                    state <= IDLE;
-
-                    if (sync_rx_bit_r != 1) begin
-                        framing_error_o <= 1;
-                    end
-
-                    if (sync_rx_bit_r && !parity_error_r) begin
-                        if (!rx2f_valid_o || f2rx_ready_i) begin
-                            rx2f_valid_o <= 1;
-                            rx2f_data_o <= shift_data_r;
-                        end
-                        else begin
-                             overrun_o <= 1;
-                        end
+            RX_STOP: begin
+                if (sampling_tick) begin                    
+                    if (framing_error_cond) begin
+                        rx_state <= RX_RESYNC;
+                    end else begin
+                        rx_state <= RX_IDLE;
                     end
                 end
             end
-                
+
+            RX_RESYNC: begin
+                if (sync_rx_bit) begin
+                    rx_state <= RX_IDLE;
+                end
+            end
+                                               
             default: begin
-                state <= IDLE;
+                rx_state <= RX_IDLE;
             end
         endcase
     end

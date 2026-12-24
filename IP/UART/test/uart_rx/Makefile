@@ -3,6 +3,7 @@
 SIM ?= verilator
 TOPLEVEL_LANG ?= verilog
 
+VERILOG_SOURCES += $(CURDIR)/../../rtl/uart_pkg.sv
 VERILOG_SOURCES += $(CURDIR)/../../rtl/uart_rx.sv
 
 COCOTB_TOPLEVEL = uart_rx
