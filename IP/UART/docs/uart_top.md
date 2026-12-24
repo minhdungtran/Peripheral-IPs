@@ -1,5 +1,6 @@
 # UART TOP MODULE
 
+- Reference: [PULP OBI UART](https://github.com/pulp-platform/obi_peripherals/tree/main/obi_uart)
 
 ## Interface
 ```systemverilog
