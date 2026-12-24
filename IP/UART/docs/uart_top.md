@@ -3,49 +3,102 @@
 
 ## Interface
 ```systemverilog
-module uart_top #(
-    parameter WIDTH = 8
-) (
+module uart_top 
+    import uart_pkg::*;
+#(
+    parameter uart_config_t CFG = UART_CONFIG_DEFAULT,
+    localparam int unsigned FIFO_LEVEL_W = $clog2(CFG.FIFO_DEPTH + 1)
+)
+(
     input logic clk_i,
-    input logic rst_i,
+    input logic rst_ni,
 
-    input logic rx_bit_i,
+    // External UART interface
+    input  logic rx_bit_i,
     output logic tx_bit_o,
 
-    input logic tx_en,
-    input logic rx_en,
-    
-    // FIFO TX
-    input  logic [WIDTH-1:0] f2tx_data_i,
-    input  logic             f2tx_valid_i,
-    output logic             tx2f_ready_o,
+    // FIFO interface
+    input  logic tx_valid_i,
+    output logic tx_ready_o,
 
-    // FIFO RX
-    input  logic             rx2f_valid_o,
-    input  logic             f2rx_ready_i,
-    output logic [WIDTH-1:0] rx2f_data_o,
-    
-    // Clock configuration
-    input logic [15:0] divisor_i,
-    input logic os_sl_i,
-    
-    // Parity configuration
+    output logic rx_valid_o,
+    input  logic rx_ready_i,
+
+    // CTRL
+    input logic tx_en_i,
+    input logic rx_en_i,
+
+    // CFG
     input logic parity_en_i,
     input logic parity_odd_i,
 
-    // Handshake
-    input  logic cfg_valid_i,
-    output logic cfg_ready_o,
-);
-```
-## Requirements
-- Instantiate one RX, one TX, one baud generator. The top module will be expoesed to two external FIFOs. 
-- Both TX and RX shares the baud generator, which create `bclk_tick_o`. Configuration update are fed from the top module to RX and TX.
-- Update configuration only when TX and RX are not busy and `cfg_valid_i && cfg_ready_o`. When this logic happens, baud generator loads new configuration and restart the division.
-- At reset, all active configuration will be LOW.
-- The UART supports independent TX and RX enable control through `tx_en`, `rx_en`.
-- Active configuration remains stable when TX and RX are processing.
+    // BAUD
+    input logic [CFG.DIVISOR_WIDTH-1:0] divisor_i,
+    input os_t  os_i,
 
-## Done when
-- [ ] lint produces no error
-- [ ] UVM environment test 
+    // STATUS
+    output logic rx_empty_o,
+    output logic rx_full_o,
+    output logic tx_empty_o,
+    output logic tx_full_o,
+    output logic rx_overrun_o,
+    
+    // DATA
+    output rx_fifo_data_t             rx_data_o,
+    input  logic [CFG.DATA_WIDTH-1:0] tx_data_i,
+
+
+    // LEVEL
+    output logic [FIFO_LEVEL_W-1:0] rx_level_o,
+    output logic [FIFO_LEVEL_W-1:0] tx_level_o,
+
+    // FIFO CTRL
+    input logic rx_flush_i,
+    input logic tx_flush_i
+);
+
+```
+## Operations
+
+Integrates the TX FIFO, RX FIFO, transmitter, receiver and clock generator. Individual module 
+behavior is defined in their respective specifications.
+  
+Clock generation
+
+- TX and RX share the same baud rate configuration and support simultaneous full-duplex communication.
+  
+- TX consumes baud ticks, while RX consumes oversampling ticks and independently aligns its sampling 
+  phase with the detected START bit.
+
+- divisor_i = 0 disables clock generation.
+
+FIFO
+
+- One fifo entry in TX presents `CFG.DATA_WIDTH` uart data.
+  One fifo entry in RX presents `CFG.DATA_WIDTH` with parity and framing error bits follow.
+
+- The fifo handshake is handled already by fifo modules.
+  
+- When the RX FIFO cannot accept a completed frame, the incoming frame is discarded and 
+  rx_overrun_o pulses HIGH for one system clock cycle.
+
+Enable and disable
+  
+- Disabling TX immediately aborts the ongoing transmission
+  and returns the TX line HIGH.
+
+- Disabling RX immediately discards the ongoing reception.
+  
+- FIFO accesses remain available while TX or RX is disabled.
+
+- Flushing a FIFO discards queued entries without interrupting ongoing transmission or reception.
+
+- Discarding an incoming frame due to FIFO flush shall not generate an overrun event.
+
+Configuration
+
+- Configuration management and validation are handled by software and the register interface. To safely 
+  update the configuration, the modified and related models should be disabled first.
+
+- Baud rate, oversampling and parity configurations shall remain stable while clock generation is enabled.
+
