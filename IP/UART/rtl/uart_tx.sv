@@ -34,7 +34,7 @@ assign data_accepted = tx_ready_o && valid_i;
 assign tx_ready_o = can_load &&  bclk_tick_i & tx_en;
 
 always_ff @(posedge clk_i) begin
-    if (!rst_ni) begin
+    if (!rst_ni || !tx_en) begin
         tx_data_r   <= '0;
     end else begin
         if (data_accepted) begin
@@ -67,7 +67,7 @@ localparam logic [DATA_BIT_W-1:0] FINAL_IDX = DATA_BIT_W'(CFG.DATA_WIDTH - 1);
 logic [DATA_BIT_W-1:0] bit_cnt;
 
 always_ff @(posedge clk_i) begin
-    if (!rst_ni) begin
+    if (!rst_ni || !tx_en) begin
         tx_bit_o <= 1'b1;
         bit_cnt  <= FINAL_IDX;
     end 
@@ -86,7 +86,7 @@ end
 //----------------------------------------------
 
 always_ff @(posedge clk_i) begin
-    if (!rst_ni) begin
+    if (!rst_ni || !tx_en) begin
         tx_state <= TX_IDLE;
     end
 
