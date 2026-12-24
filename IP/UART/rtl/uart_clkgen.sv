@@ -6,7 +6,12 @@
 //    - 1 os_tick / `divisor` system clock cycles
 //    - 1 bclk_tick / `os_rate` cycles
 // 
-// TX uses bclk_tick_o, while RX uses both 
+// TX uses bclk_tick_o, while RX os_tick. 
+//    - TX does not need oversampling
+//    - RX realigns its local oversampling counter, while os_tick_o remains free-running.
+//    - UART supports simultaneous full-duplex communication, including with different 
+//      external devices, provided they use compatible baud rates. Their system clock frequencies 
+//      can differ.
 //
 // Assumption for current implementation
 //    - The oversampling and divisor are stable during transmission and reception
