@@ -56,8 +56,13 @@ module uart_top
     input logic rx_flush_i,
     input logic tx_flush_i
 );
-
 ```
+
+## Architecture
+<p align="center">
+  <img src="uart_fifo_architecture.png" alt="I²S controller architecture showing the transmit and receive paths, FIFOs and clock generator" width="700">
+</p>
+
 ## Operations
 
 Integrates the TX FIFO, RX FIFO, transmitter, receiver and clock generator. Individual module 
