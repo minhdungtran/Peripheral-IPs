@@ -70,12 +70,22 @@ Handshake
 
 
 Parity
-- If `parity_en_i = 1`, the transmitter generates one parity bit based on the accepted data and `parity_odd_i`.
+- If `parity_en_i = 1`, the transmitter generates one parity bit based 
+  on the accepted data and `parity_odd_i`.
   
 - `parity_odd_i` HIGH ensures the total number of 1s is odd.
   
-- The parity bit is transmitted through `tx_bit_o` immediately after the final data bit and before the stop bit. The receiver independently checks the parity of the received frame.
+- The parity bit is transmitted through `tx_bit_o` immediately after the 
+  final data bit and before the stop bit. The receiver independently checks the 
+  parity of the received frame.
 
 Configuration:
-- All configurations need to be stable during transmission.
+- `parity_en_i` and `parity_odd_i` shall remain stable
+  throughout a transmission.
 
+- `tx_en` may change during transmission.
+  
+- Deasserting `tx_en` shall prevent new transactions
+  without interrupting the current frame.
+  
+- Baud ticks shall continue until the current frame completes.
