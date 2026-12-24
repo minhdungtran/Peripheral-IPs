@@ -8,7 +8,9 @@ verification, and physical implementation from RTL to GDSII.
 - [I2S](IP/I2S/)
 - [UART](IP/UART/)
 
-Currently, only the I2S controller supports the full RTL-to-GDSII flow.
+Currently:
+- I2S controller supports the full RTL-to-GDSII flow.
+- UART controller is fully verified in simulation.
 
 For architecture, implementation details, and verification instructions,
 refer to the README in each IP directory.
