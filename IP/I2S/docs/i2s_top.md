@@ -2,6 +2,10 @@
 
 The I²S IP is a standalone, bus-independent peripheral designed for SoC integration. It supports full-duplex stereo audio communication, configurable sample and slot widths, programmable clock generation, and independent TX and RX FIFOs.
 
+Reference: 
+- [NXP UM11732 — I2S Bus Specification, Rev. 3.0](https://www.nxp.com/docs/en/user-manual/UM11732.pdf)
+- [PULP Platform — UDMA_I2S](https://github.com/pulp-platform/udma_i2s/tree/master)
+
 ## Interface
 
 ```systemverilog
@@ -59,26 +63,40 @@ module i2s_top
     input  logic [CFG.CLK_DIV_WIDTH-1:0] clk_div_i
 );
 ```
+## Architecture
 
-## Specifications
+<p align="center">
+  <img src="i2s_architecture.png"
+       alt="I²S controller architecture showing the transmit and receive paths, FIFOs and clock generator"
+       width="700">
+</p>
 
-- Integration of I2S with FIFO, TX, RX and clock generator.
+## Operations
+Integrates the TX FIFO, RX FIFO, transmitter, receiver and clock generator. Individual module 
+behavior is defined in their respective specifications.
 
 - TX and RX support independent and simultanous operation.
 
-- The ws and bclk clock is shared between TX and RX.
+- The WS and BCLK clock is shared between TX and RX.
 
 - Currently, RX operates on posedge bclk, while TX on nedegde.
 
 - Each FIFO entry represents one complete stereo frame.
 
-- In FIFO handshake, the producer must maintain stable data while valid is asserted and ready is deasserted.
+- The FIFO handshake is handled already by fifo modules.
 
 - Samples are right-aligned.
 
-- Supported sample and slot widths are 16, 24 and 32 bits. The sample width must not exceed the slot width.
+Configuration
 
-- Configuration inputs must remain stable while clock generation is enabled. Configuration management and validation are handled by software and the register interface.
+- Supported sample and slot widths are 16, 24 and 32 bits. The 
+  sample width must not exceed the slot width.
+
+- `divisor_i` must be larger than 0.
+
+- Configuration inputs must remain stable while clock generation 
+  is enabled. Configuration management and validation are handled 
+  by software and the register interface.
 
 
 
