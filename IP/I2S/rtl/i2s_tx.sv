@@ -22,17 +22,9 @@ module i2s_tx
     output logic sd_o
 );
 
-// Synchronization and data load handling
-
-function automatic int unsigned width_decode(input i2s_width_t width_i);
-    case (width_i)
-        I2S_WIDTH_16: return 16;
-        I2S_WIDTH_24: return 24;
-        I2S_WIDTH_32: return 32;
-        default:      return 16;
-    endcase
-endfunction
-
+//--------------------------------------
+// Data handling
+//--------------------------------------
 function automatic logic [CFG.MAX_DATA_WIDTH-1:0]
 align_sample(
     input logic [CFG.MAX_DATA_WIDTH-1:0] data,
@@ -65,7 +57,6 @@ assign ready_o = tx_en_i && rst_ni && frame_start && bclk_rise_en_i;
 always_ff @(posedge clk_i) begin
   if (!rst_ni || !tx_en_i) begin
     slot_start_r <= 1'b0;
-    sync_o       <= 1'b0;
     ld_r         <=   '0;
     rd_r         <=   '0;
     ws_r         <= 1'b0;
@@ -75,7 +66,6 @@ always_ff @(posedge clk_i) begin
       ws_r <= ws_i;
 
       if (frame_start) begin
-        sync_o <= 1'b1;
         if (valid_i) begin
           ld_r <= align_sample(ld_i, data_width_i);
           rd_r <= align_sample(rd_i, data_width_i);
@@ -87,8 +77,26 @@ always_ff @(posedge clk_i) begin
     end
 end
 
-// Shifting logic
+//--------------------------------------
+// Sync
+//--------------------------------------
+logic frame_sync_r;
+assign sync_o = tx_en_i && (frame_start || frame_sync_r);
 
+always_ff @(posedge clk_i) begin
+  if (!rst_ni || !tx_en_i) begin
+    frame_sync_r <= 1'b0;
+  end else if (bclk_rise_en_i) begin
+    if (ws_r & !ws_i) begin
+      frame_sync_r <= 1'b1;
+    end
+  end
+end
+
+
+//--------------------------------------
+// Shifting
+//--------------------------------------
 logic [CFG.MAX_DATA_WIDTH-1:0] shift_r;
 assign sd_o = shift_r[CFG.MAX_DATA_WIDTH-1];
 
