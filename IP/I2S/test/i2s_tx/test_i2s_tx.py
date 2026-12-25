@@ -1,464 +1,519 @@
-"""Pin-only I2S TX conformance suite for cocotb 2.x and Python 3.10+.
+"""Black-box cocotb tests for i2s_tx. Set the test module to test_i2s_tx.
 
-One rising-edge stereo transfer per sampled falling WS transition. Data changes
-on falling BCLK, starting one period after WS. No internal HDL signals, RX,
-FIFO, or implementation-provided functions are used.
+All timing is in clk_i cycles. WS low selects left. Change WS with a falling
+BCLK enable, launch SD there and sample it on the next rising BCLK enable.
+The first bit cell after a WS change still carries the preceding slot's tail.
+
+F0: WS goes high to low, sync_o asserts, SD still carries the old right tail.
+R0: ready_o is high going into this clk_i edge, accept the entire stereo pair.
+F1: launch the left MSB. Each interval may contain arbitrary clk_i gaps.
+The first low WS after enable is not an edge. A sampled high must precede it.
+
+The default sweep covers W through 65 BCLK periods per channel, and a
+separate stress case goes to 1025. I2S_MAX_SLOT limits both tests. Slot
+length is set only by WS spacing. I2S_TX_SEED and I2S_TX_FRAMES control
+the randomized test. The tests do not require pytest or any DUT internals.
 """
+
 import os
 import random
-from itertools import product
+from collections import deque
 
 import cocotb
 from cocotb.triggers import Timer
 
 
-# Only the numeric width codes depend on the package encoding.
-WIDTH_CODE = {16: 0, 24: 1, 32: 2}
-FORMATS = [(w, slot) for w in WIDTH_CODE for slot in (16, 24, 32) if w <= slot]
-SEED = int(os.getenv("I2S_SEED", "0x125B17"), 0)
-FRAMES = int(os.getenv("I2S_FRAMES", "128"))
-if FRAMES < 1:
-    raise ValueError("I2S_FRAMES must be positive")
+WIDTH_CODES = {16: 0b00, 24: 0b01, 32: 0b10}
+LONG_SLOT = int(os.getenv("I2S_MAX_SLOT", "1025"), 0)
+MAX_SLOT = min(LONG_SLOT, 65)
+SEED = int(os.getenv("I2S_TX_SEED", "0x1257a"), 0)
+FRAMES = int(os.getenv("I2S_TX_FRAMES", "256"), 0)
 
-Pair = tuple[int, int]
+FALL, GAP, RISE = -1, 0, 1
+# Pin tuples are (valid, left, right). Deliberately drive nonzero invalid data.
+EMPTY = (0, -1, -1)
+ONES = (1, -1, -1)
+MARK = (1, 0xD365A7C1, 0x629A58BE)
 
 
-def serialized(pair: Pair, width: int, slot: int) -> str:
-    """Golden wire image. Start at the MSB of the low W bits of each input."""
+def configurations(dut):
+    """Validate the selected sweep before driving any truncated port values."""
+    lane = len(dut.ld_i)
+    if lane != len(dut.rd_i):
+        raise ValueError("ld_i and rd_i must have equal width")
+    if len(dut.data_width_i) != 2:
+        raise ValueError("data_width_i must match the two-bit i2s_width_t")
+    result = {w: code for w, code in WIDTH_CODES.items() if w <= lane}
+    if not result or MAX_SLOT < max(result):
+        raise ValueError("Ports and I2S_MAX_SLOT must accommodate the data widths")
+    dut._log.info("widths=%s lane=%d sweep_to=%d stress_slot=%d",
+                  result, lane, MAX_SLOT, LONG_SLOT)
+    return result
+
+
+def wire_bits(left, right, width, slot):
+    """Serialize a stereo transaction as two MSB-first, zero-padded strings."""
     mask = (1 << width) - 1
-    return "".join(format(x & mask, f"0{width}b").ljust(slot, "0") for x in pair)
+    for value in (left, right):
+        word = format(value & mask, f"0{width}b")
+        yield from map(int, word.ljust(slot, "0"))
 
 
-def random_pair(rng: random.Random, width: int) -> Pair:
-    return rng.getrandbits(width), rng.getrandbits(width)
-
-
-def limits(w: int) -> list[Pair]:
-    hi = 1 << (w - 1)
-    mask = (hi << 1) - 1
-    a = mask // 3
-    return [
-        (hi | 1, hi - 2), (0, 0), (mask, mask), (0, mask), (mask, 0),
-        (hi, hi - 1), (hi - 1, hi), (1, mask - 1), (mask - 1, 1),
-        (a, a ^ mask), (a ^ mask, a), (mask, 1), (mask, 1),
-    ]
-
-
-def failure_bit(t, source, width, slot):
-    if source is None:
-        return "idle"
-    at, pair = source
-    index = t - at - 1
-    channel, pos = divmod(index, slot)
-    label = "LR"[channel] if 0 <= channel < 2 else "?"
-    bit = f"bit[{width-1-pos}]" if pos < width else f"padding[{pos-width}]"
-    words = "underflow" if pair is None else f"L={pair[0]:#x} R={pair[1]:#x}"
-    return f"loaded@{at} {words} {label}.{bit}"
-
-
-class TxBench:
-    """The source and reference timeline advance independently of DUT outputs."""
+class Tx:
+    """Drive the public pins and compare them against a queue of wire bits."""
 
     def __init__(self, dut):
-        self.d = dut
-        self.bus = len(dut.ld_i)
-        if self.bus < max(WIDTH_CODE) or len(dut.rd_i) != self.bus:
-            raise ValueError("Expected equal left/right ports supporting 32-bit samples")
-        self.mask = (1 << self.bus) - 1
-        self.edges = self.accepted = self.empty = self.checked_bits = 0
-        self.cases = 0
-        self.last_sd = None
-        self.last_active = False
-        self.last_width = 16
-        self.rng = random.Random(SEED)
-        self.context = None
-        for pin in (dut.rst_ni, dut.tx_en_i, dut.valid_i, dut.ld_i, dut.rd_i, dut.ws_i):
-            pin.value = 0
-        dut.data_width_i.value = WIDTH_CODE[16]
-        dut.clk_i.value = 0
-        dut.bclk_fall_en_i.value = 1
-        dut.bclk_rise_en_i.value = 0
-        dut._log.info("I2S_SEED=%#x I2S_FRAMES=%d", SEED, FRAMES)
+        self.dut = dut
+        self.codes = configurations(dut)
+        self.mask = (1 << len(dut.ld_i)) - 1
+        self.cycle = 0
+        self.ws = 1
+        self.pins = EMPTY
+        self.bits = deque()
+        self.frame_id = 0
+        self.context = "initialization"
+        self.clear()
 
-    def check(self, sig, wanted, name, when):
-        # A four-state simulator must also fail on unknown or high-impedance bits.
-        observed = str(sig.value)
-        if observed == str(int(wanted)):
-            return
-        label, t, w, slot, ws, rst, en, pair, src, late = self.context
-        desc = failure_bit(t, src, w, slot)
-        raise AssertionError(
-            f"{name} {when}: expected {int(wanted)}, got {observed} | "
-            f"{label} width={w} slot={slot} BCLK={self.edges} t={t} "
-            f"WS={ws} rst_n={rst} en={en} valid={int(pair is not None)} "
-            f"offer={pair} late_setup={int(late)} | {desc} | seed={SEED:#x}"
-        )
+    def clear(self):
+        self.bits.clear()
+        self.sync = self.sd = self.pending = 0
+        self.prev_ws = None
+        self.position = "before sync"
+        self.payload = None
 
-    def drive(self, pair):
-        d = self.d
-        d.valid_i.value = int(pair is not None)
-        # Drive nonzero, changing data when invalid to expose unqualified loads.
-        left, right = pair if pair is not None else random_pair(self.rng, self.bus)
+    def check(self, name, expected, phase):
+        value = getattr(self.dut, name).value
+        # A scalar X/Z must fail even if the simulator's conversion to int
+        # is configured to resolve unknowns to zero.
+        if str(value) != str(expected):
+            valid, left, right = self.pins
+            raise AssertionError(
+                f"{name} expected {expected}, got {value} ({phase}) | {self.context} "
+                f"clk={self.cycle} bclk={self.event} ws={self.ws} "
+                f"rst_n={self.rst_n} en={self.en} width={self.width} "
+                f"code={self.codes[self.width]} slot={self.slot} "
+                f"valid={valid} ld=0x{left & self.mask:x} rd=0x{right & self.mask:x} "
+                f"wire={self.position} captured={self.payload} seed={SEED:#x}"
+            )
+
+    async def tick(self, edge=GAP, ws=None, *, en=1, rst_n=1):
+        """One complete system clock. Sample ready before the active edge.
+
+        A manually driven clock gives the inputs a half cycle to settle and
+        avoids reading a combinational ready after the DUT consumes the offer.
+        There are no concurrent drivers or unbounded waits for DUT responses.
+        """
+        d = self.dut
+        self.cycle += 1
+        self.en, self.rst_n = en, rst_n
+        self.event = {FALL: "fall", GAP: "gap", RISE: "rise"}[edge]
+        if ws is not None:
+            self.ws = ws
+        valid, left, right = self.pins
+        d.clk_i.value = 0
+        d.rst_ni.value = rst_n
+        d.tx_en_i.value = en
+        d.data_width_i.value = self.codes[self.width]
+        d.bclk_fall_en_i.value = int(edge == FALL)
+        d.bclk_rise_en_i.value = int(edge == RISE)
+        d.ws_i.value = self.ws
+        d.valid_i.value = valid
         d.ld_i.value = left & self.mask
         d.rd_i.value = right & self.mask
 
-    async def tick(self, *, label, t, width, slot, ws, pair, en, rst,
-                   ready, synced, bit, source=None, late=False):
-        """One BCLK period, starting 2 ns after the preceding rising edge.
+        active = en and rst_n
+        start = bool(active and edge == FALL and self.prev_ws == 1 and not self.ws)
+        take = int(active and edge == RISE and self.pending)
+        await Timer(5, "ns")
+        self.check("ready_o", take, "before clk rising")
+        if active:
+            phase = "receiver sample" if edge == RISE else "before clk rising"
+            self.check("sd_o", self.sd, phase)
 
-        0 ns: falling BCLK. 1 ns: WS supplied with a small clock-to-out delay.
-        3 ns: optional late input. 4 ns: check ready. 5 ns: rising transfer.
-        7 ns: check settled outputs. The next fall occurs at 10 ns.
-        """
-        d = self.d
-        self.edges += 1
-        self.context = (label, t, width, slot, ws, rst, en, pair, source, late)
-        active = bool(en and rst)
-        d.rst_ni.value = rst
-        d.tx_en_i.value = en
-        d.data_width_i.value = WIDTH_CODE[width]
-        if not late:
-            self.drive(pair)
-        await Timer(3, unit="ns")
-        if active and self.last_active:
-            self.check(d.sd_o, self.last_sd, "sd_o", "before falling BCLK (early change)")
         d.clk_i.value = 1
-        await Timer(1, unit="ns")
-        if rst:
-            self.check(d.sd_o, bit, "sd_o", "after falling BCLK")
-        d.clk_i.value = 0
-        d.bclk_fall_en_i.value = 0
-        d.bclk_rise_en_i.value = 1
-        d.ws_i.value = ws
-        await Timer(2, unit="ns")
-        if late:
-            self.drive(pair)
-        await Timer(1, unit="ns")
-        if rst:
-            self.check(d.sd_o, bit, "sd_o", "before rising BCLK")
-            # This is the value seen by a synchronous FIFO. Reading ready
-            # after the edge would lose a correct pulse that has just cleared.
-            self.check(d.ready_o, ready, "ready_o", "before rising BCLK")
-        await Timer(1, unit="ns")
-        d.clk_i.value = 1
-        await Timer(2, unit="ns")
-        self.check(d.sync_o, synced, "sync_o", "after rising BCLK")
-        self.check(d.sd_o, bit, "sd_o", "after rising BCLK")
-        d.clk_i.value = 0
-        d.bclk_rise_en_i.value = 0
-        d.bclk_fall_en_i.value = 1
-        if source is not None:
-            self.checked_bits += 1
-        self.last_sd, self.last_active, self.last_width = bit, active, width
-        if ready:
-            if pair is None:
-                self.empty += 1
-            else:
-                self.accepted += 1
-
-    async def prepare(self, width, slot, label, reset):
-        # First leave the old configuration while disabled. Change the
-        # configuration in a separate disabled cycle, before re-enabling.
-        if self.edges:
-            await self.tick(label=label, t=-3, width=self.last_width, slot=slot,
-                            ws=0, pair=None, en=0, rst=1, ready=0, synced=0, bit=0)
-        if reset:
-            for t in (-2, -1):
-                await self.tick(label=label, t=t, width=width, slot=slot, ws=0,
-                                pair=None, en=0, rst=0, ready=0, synced=0, bit=0)
-        await self.tick(label=label, t=-1, width=width, slot=slot, ws=0,
-                        pair=None, en=0, rst=1, ready=0, synced=0, bit=0)
-
-    async def run(self, w, s, offers, frames, label, *, start=None, cut=None,
-                  late=(), reset=True, prefix_ws=None):
-        """Source schedule keyed by rising-edge index, relative to first WS fall.
-
-        An offer remains stable until its scheduled handshake. An interval
-        cut=(kind, first, length) interrupts the stream without pausing WS.
-        Waveforms end AFTER checking the last right LSB at t=frames*period.
-        """
-        assert (w, s) in FORMATS and frames >= 1
-        period = 2 * s
-        start = 1 - period if start is None else start
-        assert start < 0 and start % period != 0
-        assert all(start <= at < frames * period for at in offers)
-        late = set(late)
-        assert late.issubset(offers)
-        if cut:
-            kind, at, duration = cut
-            assert duration >= 1 and kind in ("reset", "disable")
-            assert (at + duration) % period != 0, "Avoid ambiguous simultaneous enable and WS fall"
+        if not active:
+            self.clear()
         else:
-            kind, at, duration = "", 0, 0
-        await self.prepare(w, s, label, reset)
-        self.cases += 1
-        held = None
-        sent = 0
-        source = None
-        wire = ""
-        synced = False
-        for t in range(start, frames * period + 1):
-            ws = (t // s) & 1
-            if prefix_ws is not None and t < 0:
-                ws = prefix_ws(t)
-            interrupted = at <= t < at + duration
-            rst = int(not (interrupted and kind == "reset"))
-            en = int(not (interrupted and kind == "disable"))
-            if t in offers:
-                assert held is None, f"Invalid source schedule, stalled data replaced at {t}"
-                held = offers[t]
-            if not (rst and en):
-                source = None
-                synced = False
-            # These decisions follow the generated WS timeline, not DUT ready.
-            load = bool(rst and en and t >= 0 and t % period == 0)
-            if load:
-                synced = True
-            # The current falling edge transmits the OLD frame's final bit
-            # even when the upcoming rising edge accepts a new stereo pair.
-            bit = int(wire[t - source[0] - 1]) if source is not None else 0
-            await self.tick(label=label, t=t, width=w, slot=s, ws=ws, pair=held,
-                            en=en, rst=rst, ready=load, synced=synced,
-                            bit=bit, source=source, late=t in late)
-            if load:
-                source = (t, held)
-                wire = serialized(held if held is not None else (0, 0), w, s)
-                if held is not None:
-                    sent += 1
-                held = None
-        assert sent == len(offers), f"Invalid stimulus, {len(offers)-sent} offers left"
+            if edge == FALL:
+                self.prev_ws = self.ws
+                # Consume the old bit BEFORE accepting a new frame. For S=W,
+                # this is the previous right LSB on the very same WS fall.
+                if self.bits:
+                    offset = 2 * self.slot - len(self.bits)
+                    channel, index = divmod(offset, self.slot)
+                    self.position = f"frame {self.frame_id} {'LR'[channel]}[{index}]"
+                    self.sd = self.bits.popleft()
+                elif self.sync:
+                    raise AssertionError("Stimulus error: exhausted frame before WS fall")
+                if start:
+                    if self.bits:
+                        raise AssertionError("Stimulus error: early frame boundary")
+                    self.sync = 1
+                self.pending = int(start)
+            if take:
+                self.pending = 0
+                self.frame_id += 1
+                if not valid:
+                    left = right = 0
+                self.payload = (f"L={left & self.mask:#x},R={right & self.mask:#x}"
+                                if valid else "underflow")
+                self.bits.extend(wire_bits(left, right, self.width, self.slot))
 
-    async def continuous(self, w, s, pairs, label, *, reset=True):
-        # Offer the next frame immediately after acceptance, with valid held
-        # high across all words. The very last frame runs with valid low.
-        p = 2 * s
-        offers = {(-1 if i == 0 else (i-1)*p + 1): v for i, v in enumerate(pairs)}
-        await self.run(w, s, offers, len(pairs), label, reset=reset)
+        await Timer(5, "ns")
+        self.check("sync_o", self.sync, "after clk rising")
+        self.check("sd_o", self.sd, "after clk rising")
+        if not take:
+            self.check("ready_o", 0, "after clk rising")
 
-    def summary(self):
-        self.d._log.info(
-            "%d scenarios, %d rising edges, %d transfers, %d empty deadlines "
-            "(includes final boundary), %d serial positions checked",
-            self.cases, self.edges, self.accepted, self.empty, self.checked_bits,
-        )
+    async def idle(self, cycles):
+        for _ in range(cycles):
+            await self.tick()
 
+    async def bit(self, ws, *, after=None, gaps=None):
+        """One falling/rising BCLK pair with independently variable spacing."""
+        await self.tick(FALL, ws)
+        if gaps:
+            await self.idle(gaps())
+        await self.tick(RISE)
+        if after is not None:
+            self.pins = after
+        if gaps:
+            await self.idle(gaps())
 
-@cocotb.test()
-async def test_first_frame_and_channel_order(dut):
-    """First left MSB, different channels, right LSB on WS fall, then silence."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        pair = ((1 << (w - 1)) | 0x210, 0x4081)
-        await tb.run(w, s, {-1: pair}, 2, "first frame")
-    tb.summary()
+    async def setup(self, width, slot, *, ws=1, prime=True):
+        """Start in reset. Optionally join a stream in its right slot."""
+        assert width <= slot <= LONG_SLOT
+        self.width, self.slot = width, slot
+        self.pins = ONES
+        await self.tick(ws=ws, rst_n=0, en=0)
+        await self.tick(ws=ws, rst_n=0)
+        await self.tick(ws=ws)
+        if prime:
+            await self.bit(1)
 
+    async def frame(self, pins, *, after=None, gaps=None):
+        """Drive two whole slots. The next WS fall checks the final right bit."""
+        self.pins = pins
+        await self.bit(0, after=after, gaps=gaps)
+        for index in range(1, 2 * self.slot):
+            await self.bit(int(index >= self.slot), gaps=gaps)
 
-@cocotb.test()
-async def test_signed_extremes_back_to_back(dut):
-    """Zero, -1, min/max, alternating bits, repeated pairs and no idle clocks."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        await tb.continuous(w, s, limits(w), "extremes")
-    tb.summary()
+    async def finish(self):
+        """Flush the last right bit into an empty next frame, then disable."""
+        self.pins = EMPTY
+        await self.bit(0)
+        await self.tick(en=0)
 
 
 @cocotb.test()
-async def test_all_boundary_bits(dut):
-    """All 16 L/R endpoint combinations, including both WS transitions."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        pairs = [(lm << (w-1) | 0x2420 | ll, rm << (w-1) | 0x1a02 | rl)
-                 for lm, ll, rm, rl in product((0, 1), repeat=4)]
-        await tb.continuous(w, s, pairs, "endpoint combinations")
-    tb.summary()
+async def test_reset_and_first_sync(dut):
+    """Boot at either WS level. No unqualified start or early serial data."""
+    b = Tx(dut)
+    for width in b.codes:
+        for ws in (0, 1):
+            b.context = f"boot with WS={ws}"
+            await b.setup(width, width, ws=ws, prime=False)
+            await b.idle(9)
+            for _ in range(width):
+                await b.bit(ws)
+            if not ws:
+                await b.bit(1)
+            await b.frame(ONES, after=EMPTY)
+            await b.frame(MARK)
+            await b.finish()
+
+
+@cocotb.test()
+async def test_inactive_ws_history(dut):
+    """A high sampled only while disabled or reset cannot qualify the first low."""
+    b = Tx(dut)
+    for width in b.codes:
+        for control in ({"en": 0}, {"rst_n": 0}, {"en": 0, "rst_n": 0}):
+            b.context = f"release {control} on low WS"
+            await b.setup(width, width, ws=0, prime=False)
+            for _ in range(width):
+                await b.tick(FALL, 1, **control)
+                await b.tick(RISE, **control)
+            # First active falling enable sees low. Require a *new* high-low.
+            for _ in range(width):
+                await b.bit(0)
+            for _ in range(width):
+                await b.bit(1)
+            await b.frame(MARK, after=EMPTY)
+            await b.finish()
+
+
+@cocotb.test()
+async def test_patterns_and_signed_extremes(dut):
+    """Check zeros, ones, sign bits, extrema, checkerboards and stereo order."""
+    b = Tx(dut)
+    for width in b.codes:
+        sign = 1 << (width - 1)
+        alt = sum(1 << i for i in range(0, width, 2))
+        pairs = [(0, 0), (-1, -1), (-1, 0), (0, -1), (-sign, sign - 1),
+                 (sign - 1, -sign), (1, -2), (-2, 1), (alt, ~alt), (~alt, alt)]
+        for slot in sorted({width, MAX_SLOT}):
+            await b.setup(width, slot)
+            for i, (left, right) in enumerate(pairs):
+                b.context = f"pattern {i}"
+                await b.frame((1, left, right), after=EMPTY)
+            await b.finish()
 
 
 @cocotb.test()
 async def test_walking_bits(dut):
-    """One-hot and one-cold patterns at every bit of both channels."""
-    tb = TxBench(dut)
-    for w in WIDTH_CODE:
-        mask = (1 << w) - 1
-        pairs = []
-        for i in range(w):
-            b = 1 << i
-            pairs.extend([(b, 0), (0, b), (mask ^ b, mask), (mask, mask ^ b)])
-        await tb.continuous(w, w, pairs, "walking bits")
-    tb.summary()
+    """Exercise each data position in each channel, including both LSBs."""
+    b = Tx(dut)
+    for width in b.codes:
+        await b.setup(width, width)
+        for index in range(width):
+            bit = 1 << index
+            b.context = f"walking one {index}"
+            await b.frame((1, bit, 0))
+            await b.frame((1, 0, bit))
+            b.context = f"walking zero {index}"
+            await b.frame((1, ~bit, ~bit))
+        await b.finish()
 
 
 @cocotb.test()
-async def test_right_alignment_and_zero_padding(dut):
-    """Change unused upper bits independently. All trailing positions stay zero."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        low = (1 << w) - 1
-        high = tb.mask ^ low
-        pairs = []
-        for left, right in [(0, 1), (low, low), (1 << (w-1), low-2), (0, 0)]:
-            for a, b in ((0, high), (high, 0), (high, high), (0, 0)):
-                pairs.append((left | a, right | b))
-        await tb.continuous(w, s, pairs, "right alignment and fill")
-    tb.summary()
+async def test_right_alignment_and_ignored_bits(dut):
+    """Keep payload constant, invert every unused bit, then drive upper bits only."""
+    b = Tx(dut)
+    for width in b.codes:
+        mask = (1 << width) - 1
+        upper = b.mask ^ mask
+        left, right = MARK[1] & mask, MARK[2] & mask
+        await b.setup(width, width)
+        b.context = "upper-bit independence"
+        for hi_l, hi_r in [(0, 0), (upper, 0), (0, upper), (upper, upper)]:
+            await b.frame((1, hi_l | left, hi_r | right))
+        await b.frame((1, upper, upper))
+        await b.finish()
 
 
 @cocotb.test()
-async def test_wait_for_genuine_ws_fall(dut):
-    """WS low at enable is insufficient. Neither initial high nor WS rise loads."""
-    tb = TxBench(dut)
-    for w in WIDTH_CODE:
-        for initial in (0, 1):
-            start = -5*w + 1
-            await tb.run(w, w, {start: (tb.mask, 1)}, 1,
-                         f"waiting with initial WS={initial}", start=start,
-                         prefix_ws=lambda t: int(initial or t >= -2*w))
-    tb.summary()
+async def test_all_slot_lengths_and_padding(dut):
+    """Sweep all lengths from W to 65 or the lower configured test limit."""
+    b = Tx(dut)
+    for width in b.codes:
+        for slot in range(width, MAX_SLOT + 1):
+            b.context = f"padding {slot - width} bits"
+            await b.setup(width, slot)
+            await b.frame(ONES)
+            await b.frame((1, 1, 1))
+            await b.finish()
 
 
 @cocotb.test()
-async def test_enable_phase_sweep(dut):
-    """Enable at every noncoincident position in both channels and padding."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        for lead in range(1, 2*s):
-            await tb.run(w, s, {-lead: (tb.mask ^ 2, 0x421)}, 1,
-                         f"enabled {lead} edges before first WS fall", start=-lead)
-    tb.summary()
+async def test_long_padding_and_restart(dut):
+    """Force long runs of zeros past power-of-two boundaries, then restart."""
+    b = Tx(dut)
+    for width in b.codes:
+        b.context = "long padding, no data repetition"
+        await b.setup(width, LONG_SLOT)
+        await b.frame(ONES, after=MARK)
+        await b.frame(MARK, after=EMPTY)
+        await b.finish()
 
 
 @cocotb.test()
-async def test_exact_deadline_and_late_arrival(dut):
-    """Late setup on the exact deadline must work. One edge late waits a frame."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        p = 2 * s
-        a, b, c = (tb.mask, 1), (1, tb.mask), (tb.mask ^ 1, tb.mask ^ 2)
-        # First load at t=0. Miss p, hold b until 2p, present c exactly at 3p.
-        await tb.run(w, s, {0: a, p+1: b, 3*p: c}, 5, "deadline",
-                     late=(0, p+1, 3*p))
-    tb.summary()
-
-
-@cocotb.test()
-async def test_valid_arrival_phase_sweep(dut):
-    """Sweep arrival from one clock after an empty deadline to the next load."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        p = 2 * s
-        # Alternate missing and accepting a deadline. An arrival in either
-        # slot must never replace half of the silent stereo pair.
-        offers = {(2*i)*p + i+1: (tb.mask ^ (i << 1), 2*i+1) for i in range(p)}
-        await tb.run(w, s, offers, 2*p, "arrival sweep", late=offers.keys())
-    tb.summary()
+async def test_continuous_valid_maximum_rate(dut):
+    """Back-to-back BCLK events, valid held high, new offer after every transfer."""
+    b = Tx(dut)
+    for width in b.codes:
+        for slot in sorted({width, MAX_SLOT}):
+            await b.setup(width, slot)
+            words = [(1, i * 0x9E3779B1, ~(i * 0x85EBCA77)) for i in range(65)]
+            for i in range(len(words) - 1):
+                b.context = f"back-to-back frame {i}"
+                await b.frame(words[i], after=words[i + 1])
+            await b.frame(words[-1], after=EMPTY)
+            await b.finish()
 
 
 @cocotb.test()
 async def test_underflow_and_recovery(dut):
-    """Starve from startup, refill, starve after audio, resume without WS drift."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        p = 2*s
-        offers = {3*p-1: (tb.mask, tb.mask), 4*p: (1, 0),
-                  9*p-s: (0x1234, 0x5679), 9*p+1: (tb.mask, 7)}
-        await tb.run(w, s, offers, 12, "underflow and refill")
-    tb.summary()
+    """First-frame underflow, single holes, long silence and immediate recovery."""
+    b = Tx(dut)
+    for width in b.codes:
+        for slot in sorted({width, MAX_SLOT}):
+            await b.setup(width, slot)
+            for i, offer in enumerate([EMPTY, MARK, EMPTY, ONES] + [EMPTY] * 16
+                                      + [MARK, EMPTY, MARK, ONES]):
+                b.context = f"underflow sequence {i}"
+                await b.frame(offer, after=ONES if not offer[0] else EMPTY)
+            await b.finish()
 
 
 @cocotb.test()
-async def test_stalled_frame_and_atomic_capture(dut):
-    """Replace both inputs immediately after each accepted pair, including R."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        p = 2*s
-        offers = {0: (1, tb.mask), 1: (tb.mask, 0),
-                  p+1: (0, 0x5555), 2*p+1: (0xaaaa, 1)}
-        await tb.run(w, s, offers, 5, "atomic capture")
-    tb.summary()
-
-
-async def interrupt_sweep(dut, kind):
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        p = 2*s
-        for phase in range(p):
-            first = p + phase
-            length = 2 if phase == p-1 else 1
-            # Never withdraw a stalled word. No new offer is pending at reset.
-            # The replacement is held through resynchronization.
-            offers = {-1: (tb.mask, tb.mask)}
-            if phase:
-                offers[p] = (tb.mask ^ 1, tb.mask)
-            resume = first + length
-            recovery = (resume // p + 1) * p
-            offers[resume] = (0x4001, tb.mask ^ 0x2a)
-            await tb.run(w, s, offers, recovery//p + 1,
-                         f"{kind} phase={phase} length={length}",
-                         cut=(kind, first, length))
-        # Keep clock and WS running over several whole interrupted frames.
-        offers = {0: (tb.mask, 1), 4*p+3: (1, tb.mask)}
-        await tb.run(w, s, offers, 6, f"long {kind}", cut=(kind, p+3, 3*p))
-    tb.summary()
+async def test_valid_around_ready(dut):
+    """Offer for one clk_i only. Only offset zero may affect the frame."""
+    b = Tx(dut)
+    for width in b.codes:
+        await b.setup(width, width)
+        for offset in (-3, -2, -1, 0, 1, 2, 3):
+            b.context = f"valid pulse at R0{offset:+d}"
+            # Place the pulse on F0, in a gap, on R0 or after R0.
+            for delta in range(-3, 4):
+                b.pins = MARK if delta == offset else EMPTY
+                edge = {-3: FALL, 0: RISE}.get(delta, GAP)
+                await b.tick(edge, 0)
+            b.pins = EMPTY
+            for i in range(1, 2 * width):
+                await b.bit(int(i >= width))
+        await b.finish()
 
 
 @cocotb.test()
-async def test_disable_and_resynchronize(dut):
-    """Disable in each data, padding, transition or load position and restart."""
-    await interrupt_sweep(dut, "disable")
+async def test_stereo_latched_together(dut):
+    """Poison both inputs after R0, especially at the left-to-right change."""
+    b = Tx(dut)
+    rng = random.Random(SEED ^ 0xABA)
+    for width in b.codes:
+        await b.setup(width, MAX_SLOT)
+        for pair in (MARK, ONES, (1, 0, 0), EMPTY):
+            b.context = f"change both lanes after capture {pair}"
+            b.pins = EMPTY
+            await b.tick(FALL, 0)
+            await b.idle(5)
+            b.pins = pair
+            await b.tick(RISE)
+            for i in range(1, 2 * b.slot):
+                b.pins = (1, rng.getrandbits(32), rng.getrandbits(32))
+                await b.tick(FALL, int(i >= b.slot))
+                b.pins = (1, ~pair[1], ~pair[2])
+                await b.tick(RISE)
+        await b.finish()
 
 
 @cocotb.test()
-async def test_reset_and_resynchronize(dut):
-    """Assert active-low reset at every phase, with TX enabled."""
-    await interrupt_sweep(dut, "reset")
+async def test_paused_bclk_holds_outputs(dut):
+    """Pause before the capture, after it, during both payloads and in padding."""
+    b = Tx(dut)
+    for width in b.codes:
+        await b.setup(width, MAX_SLOT)
+        b.context = "clock-enable gaps"
+        b.pins = ONES
+        stops = {0, 1, width, width + 1, b.slot, b.slot + 1,
+                 b.slot + width, 2 * b.slot - 1}
+        for i in range(2 * b.slot):
+            await b.tick(FALL, int(i >= b.slot))
+            if i in stops:
+                await b.idle(257 if i == 0 else 31)
+            await b.tick(RISE)
+            b.pins = EMPTY
+            if i in stops:
+                await b.idle(127 if i == 1 else 17)
+        await b.frame(MARK)
+        await b.finish()
+
+
+async def interrupt_frame(dut, reset):
+    """Abort on either enable, or between enables, then prove clean restart."""
+    b = Tx(dut)
+    action = "reset" if reset else "disable"
+    control = {"rst_n": 0} if reset else {"en": 0}
+    for width in b.codes:
+        for slot in sorted({width, MAX_SLOT}):
+            # Cell 0 carries the old right tail, cell S the left tail.
+            # Cells W and S+W are the LSBs. S+W may be the next frame start.
+            targets = {0, 1, width // 2, width, slot - 1, slot, slot + 1,
+                       slot + width // 2, slot + width, 2 * slot - 1, 2 * slot}
+            for cell in sorted(targets):
+                for phase in (FALL, GAP, RISE):
+                    b.context = f"{action} at cell {cell}, phase {phase}"
+                    await b.setup(width, slot)
+                    b.pins = ONES
+                    for i in range(cell):
+                        await b.bit(int(i >= slot))
+                    ws = int(slot <= cell < 2 * slot)
+                    if phase == FALL:
+                        await b.tick(FALL, ws, **control)
+                        await b.tick(RISE, **control)
+                    else:
+                        await b.tick(FALL, ws)
+                        await b.tick(phase, **control)
+                        if phase == GAP:
+                            await b.tick(RISE, **control)
+
+                    # Ignore a complete high-to-low transition while inactive.
+                    for level in (1, 0):
+                        await b.tick(FALL, level, **control)
+                        await b.tick(RISE, **control)
+                    await b.bit(0)
+                    await b.bit(0)
+                    await b.bit(1)
+                    await b.frame(MARK, after=EMPTY)
+                    await b.finish()
 
 
 @cocotb.test()
-async def test_queued_input_while_disabled(dut):
-    """A waiting producer sees no handshake until the first eligible WS fall."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        p = 2*s
-        await tb.run(w, s, {0: (tb.mask, 1), 1: (1, tb.mask)}, 4,
-                     "held during disable", cut=("disable", 3, 2*p))
-    tb.summary()
+async def test_disable_in_each_field(dut):
+    """Disable wins over a simultaneous transfer or serial bit launch."""
+    await interrupt_frame(dut, reset=False)
 
 
 @cocotb.test()
-async def test_reconfigure_while_disabled(dut):
-    """Every ordered pair of formats without a global reset in between."""
-    tb = TxBench(dut)
-    for old, new in product(FORMATS, repeat=2):
-        for w, s in (old, new):
-            await tb.continuous(w, s, [(0x80000001, 0x807fff), (tb.mask, 0)],
-                                f"format {old}->{new}", reset=tb.cases == 0)
-    tb.summary()
+async def test_reset_in_each_field(dut):
+    """Active-low reset clears synchronized state, data and pending transfers."""
+    await interrupt_frame(dut, reset=True)
 
 
 @cocotb.test()
-async def test_random_continuous(dut):
-    """Full-rate random frames in each format, no ready/valid bubbles."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        rng = random.Random(SEED ^ (w << 8) ^ s)
-        pairs = [random_pair(rng, tb.bus) for _ in range(FRAMES)]
-        await tb.continuous(w, s, pairs, "random full-rate")
-    tb.summary()
+async def test_single_cycle_abort_and_reconfiguration(dut):
+    """One-cycle abort, immediate re-enable, repeated width changes while off."""
+    b = Tx(dut)
+    widths = list(b.codes)
+    await b.setup(widths[0], widths[0])
+    for i, width in enumerate(widths + widths[::-1]):
+        b.context = f"one-cycle abort {i}"
+        b.pins = ONES
+        await b.bit(0)
+        await b.bit(0)
+        # Each abort lasts exactly one clk_i period.
+        en, rst_n = ((0, 1), (1, 0), (0, 0))[i % 3]
+        await b.tick(en=en, rst_n=rst_n)
+        if not en:
+            b.width = width
+            b.slot = width if i % 2 else MAX_SLOT
+        await b.bit(0)
+        await b.bit(1)
+        await b.frame(MARK, after=EMPTY)
+    await b.finish()
 
 
 @cocotb.test()
-async def test_random_valid_gaps(dut):
-    """Reproducible stalls, missed loads, in-slot arrivals and late setup."""
-    tb = TxBench(dut)
-    for w, s in FORMATS:
-        rng = random.Random(SEED ^ (s << 12) ^ w)
-        p = 2*s
-        offers, late = {}, []
-        for f in range(FRAMES):
-            if rng.randrange(4) == 0:
-                continue
-            t = f*p - rng.randrange(p)
-            offers[t] = random_pair(rng, tb.bus)
-            if rng.randrange(2):
-                late.append(t)
-        await tb.run(w, s, offers, FRAMES + 1, "random gaps", late=late)
-    tb.summary()
+async def test_randomized_stream(dut):
+    """Repeatable, independent data, valid, slot, width and BCLK gap choices."""
+    b = Tx(dut)
+    rng = random.Random(SEED)
+    if FRAMES <= 0:
+        raise ValueError("I2S_TX_FRAMES must be positive")
+    dut._log.info("seed=%#x frames=%d", SEED, FRAMES)
+
+    def gaps():
+        return rng.choice((0, 0, 0, 0, 1, 1, 2, 3, 7))
+
+    def offer():
+        return (int(rng.randrange(4) != 0), rng.getrandbits(len(dut.ld_i)),
+                rng.getrandbits(len(dut.rd_i)))
+
+    counts = {w: [0, 0] for w in b.codes}
+    done = 0
+    while done < FRAMES:
+        for width in b.codes:
+            if done == FRAMES:
+                break
+            slot = rng.randint(width, MAX_SLOT)
+            await b.setup(width, slot)
+            pins = offer()
+            for _ in range(min(8, FRAMES - done)):
+                b.context = f"random frame {done}"
+                following = offer()
+                await b.frame(pins, after=following, gaps=gaps)
+                counts[width][pins[0]] += 1
+                pins = following
+                done += 1
+            await b.finish()
+    dut._log.info("Random frames per width [underflow, valid] = %s", counts)
