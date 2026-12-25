@@ -52,122 +52,137 @@ module i2s_top
     input  logic [CFG.CLK_DIV_WIDTH-1:0] clk_div_i
 );
 
+//-----------------------------------
 // Clock generator
+//-----------------------------------
 logic ws_int;
 logic bclk_int;
+logic bclk_rise_en_int;
+logic bclk_fall_en_int;
 assign ws_o = ws_int;
 assign bclk_o = bclk_int;
 
-logic bclk_rise_en_int;
-logic bclk_fall_en_int;
+i2s_clkgen #(
+.CFG (CFG)
+) u_clkgen (
+    .clk_i          (clk_i),
+    .rst_ni         (rst_ni),
 
-// FIFO -> Transmitter
-logic [FRAME_WIDTH-1:0] f2tx_data;
+    .bclk_rise_en_o (bclk_rise_en_int),
+    .bclk_fall_en_o (bclk_fall_en_int),
+    .ws_o           (ws_int),
+    .bclk_o         (bclk_int),
+
+    .clk_en_i       (clk_en_i),
+    .clk_div_i      (clk_div_i),
+    .slot_width_i   (slot_width_i)
+);
+
+//-----------------------------------
+// FIFO -> TX
+//-----------------------------------
+logic tx2f_ready;
+logic f2tx_valid;
+logic [FRAME_WIDTH-1:0]        f2tx_data;
 logic [CFG.MAX_DATA_WIDTH-1:0] tx_fifo_ld, tx_fifo_rd;
 assign tx_fifo_ld = f2tx_data[CFG.MAX_DATA_WIDTH-1:0];
 assign tx_fifo_rd = f2tx_data[FRAME_WIDTH-1:CFG.MAX_DATA_WIDTH];
 
-logic tx2f_ready;
-logic f2tx_valid;
+fifo #(
+    .WIDTH (FRAME_WIDTH),
+    .DEPTH (CFG.FIFO_DEPTH)
+) u_tx_fifo (
+    .clk_i   (clk_i),
+    .rst_ni  (rst_ni),
+    .flush_i (tx_fifo_flush_i),
 
+    .data_i  (tx_data_i),
+    .valid_i (tx_valid_i),
+    .ready_o (tx_ready_o),
+
+    .data_o  (f2tx_data),
+    .valid_o (f2tx_valid),
+    .ready_i (tx2f_ready),
+
+    .empty_o (tx_fifo_empty_o),
+    .full_o  (tx_fifo_full_o),
+    .level_o (tx_level_o)
+);
+
+i2s_tx #(
+    .CFG (CFG)
+) u_tx (
+    .rst_ni         (rst_ni),
+    .clk_i          (clk_i),
+
+    .bclk_rise_en_i (bclk_rise_en_int),
+    .bclk_fall_en_i (bclk_fall_en_int),
+    .ws_i           (ws_int),
+    .sd_o           (sd_o),
+
+    .tx_en_i        (tx_en_i),
+    .data_width_i   (data_width_i),
+
+    .valid_i        (f2tx_valid),
+    .ld_i           (tx_fifo_ld),
+    .rd_i           (tx_fifo_rd),
+    .sync_o         (tx_sync_o),
+    .ready_o        (tx2f_ready)
+    );
+
+//-----------------------------------
 // RX -> FIFO
-logic [FRAME_WIDTH-1:0] rx2f_data;
+//-----------------------------------
+logic rx2fifo_valid;
+logic f2rx_ready;
+logic [FRAME_WIDTH-1:0]        rx2f_data;
 logic [CFG.MAX_DATA_WIDTH-1:0] rx_fifo_ld, rx_fifo_rd;
 assign rx2f_data = {rx_fifo_rd, rx_fifo_ld};
 
-logic rx2fifo_valid;
-logic f2rx_ready;
+i2s_rx #(
+    .CFG (CFG)
+) u_rx (
+    .rst_ni         (rst_ni),
+    .clk_i          (clk_i),
 
-// Error handling
-logic tx_underflow;
-logic rx_overflow;
-assign tx_underflow = (tx2f_ready && !f2tx_valid && !tx_fifo_flush_i);
-assign rx_overflow = (!f2rx_ready && rx2fifo_valid && !rx_fifo_flush_i);
-assign tx_underflow_o = tx_underflow;
-assign rx_overflow_o = rx_overflow;
+    .bclk_rise_en_i (bclk_rise_en_int),
+    .ws_i           (ws_int),
+    .sd_i           (sd_i),
 
-    i2s_clkgen #(
-        .CFG (CFG)
-    ) u_clkgen (
-        .clk_i          (clk_i),
-        .bclk_rise_en_o (bclk_rise_en_int),
-        .bclk_fall_en_o (bclk_fall_en_int),
-        .rst_ni         (rst_ni),
-        .clk_en_i       (clk_en_i),
-        .clk_div_i      (clk_div_i),
-        .slot_width_i   (slot_width_i),
-        .ws_o           (ws_int),
-        .bclk_o         (bclk_int)
-    );
+    .rx_en_i        (rx_en_i),
+    .data_width_i   (data_width_i),
 
-    fifo #(
-        .WIDTH (FRAME_WIDTH),
-        .DEPTH (CFG.FIFO_DEPTH)
-    ) u_tx_fifo (
-        .clk_i   (clk_i),
-        .rst_ni  (rst_ni),
-        .flush_i (tx_fifo_flush_i),
-        .data_i  (tx_data_i),
-        .valid_i (tx_valid_i),
-        .ready_o (tx_ready_o),
-        .data_o  (f2tx_data),
-        .valid_o (f2tx_valid),
-        .ready_i (tx2f_ready),
-        .empty_o (tx_fifo_empty_o),
-        .full_o  (tx_fifo_full_o),
-        .level_o (tx_level_o)
-    );
+    .sync_o         (rx_sync_o),
+    .valid_o        (rx2fifo_valid),
+    .ld_o           (rx_fifo_ld),
+    .rd_o           (rx_fifo_rd)
+);
 
-    i2s_tx #(
-        .CFG (CFG)
-    ) u_tx (
-        .rst_ni         (rst_ni),
-        .clk_i          (clk_i),
-        .bclk_rise_en_i (bclk_rise_en_int),
-        .bclk_fall_en_i (bclk_fall_en_int),
-        .ws_i           (ws_int),
-        .tx_en_i        (tx_en_i),
-        .data_width_i   (data_width_i),
-        .valid_i        (f2tx_valid),
-        .ld_i           (tx_fifo_ld),
-        .rd_i           (tx_fifo_rd),
-        .sync_o         (tx_sync_o),
-        .ready_o        (tx2f_ready),
-        .sd_o           (sd_o)
-    );
+fifo #(
+    .WIDTH (FRAME_WIDTH),
+    .DEPTH (CFG.FIFO_DEPTH)
+) u_rx_fifo (
+    .clk_i   (clk_i),
+    .rst_ni  (rst_ni),
+    .flush_i (rx_fifo_flush_i),
 
-    i2s_rx #(
-        .CFG (CFG)
-    ) u_rx (
-        .rst_ni         (rst_ni),
-        .clk_i          (clk_i),
-        .bclk_rise_en_i (bclk_rise_en_int),
-        .ws_i           (ws_int),
-        .sd_i           (sd_i),
-        .rx_en_i        (rx_en_i),
-        .data_width_i   (data_width_i),
-        .sync_o         (rx_sync_o),
-        .valid_o        (rx2fifo_valid),
-        .ld_o           (rx_fifo_ld),
-        .rd_o           (rx_fifo_rd)
-    );
+    .data_i  (rx2f_data),
+    .valid_i (rx2fifo_valid),
+    .ready_o (f2rx_ready),
 
-    fifo #(
-        .WIDTH (FRAME_WIDTH),
-        .DEPTH (CFG.FIFO_DEPTH)
-    ) u_rx_fifo (
-        .clk_i   (clk_i),
-        .rst_ni  (rst_ni),
-        .flush_i (rx_fifo_flush_i),
-        .data_i  (rx2f_data),
-        .valid_i (rx2fifo_valid),
-        .ready_o (f2rx_ready),
-        .data_o  (rx_data_o),
-        .valid_o (rx_valid_o),
-        .ready_i (rx_ready_i),
-        .empty_o (rx_fifo_empty_o),
-        .full_o  (rx_fifo_full_o),
-        .level_o (rx_level_o)
-    );
+    .data_o  (rx_data_o),
+    .valid_o (rx_valid_o),
+    .ready_i (rx_ready_i),
+    
+    .empty_o (rx_fifo_empty_o),
+    .full_o  (rx_fifo_full_o),
+    .level_o (rx_level_o)
+);
+
+//-----------------------------------
+// Error
+//-----------------------------------
+assign tx_underflow_o = (tx2f_ready && !f2tx_valid && !tx_fifo_flush_i);
+assign rx_overflow_o = (!f2rx_ready && rx2fifo_valid && !rx_fifo_flush_i);
 
 endmodule
