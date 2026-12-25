@@ -40,26 +40,6 @@ end
 //-------------------------------
 // Counting logic
 //-------------------------------
-function automatic logic signed [CFG.MAX_DATA_WIDTH-1:0]
-sign_extend(
-    input logic [CFG.MAX_DATA_WIDTH-1:0] data,
-    input i2s_width_t width
-);
-    case (width)
-        I2S_WIDTH_16:
-            return CFG.MAX_DATA_WIDTH'($signed(data[15:0]));
-
-        I2S_WIDTH_24:
-            return CFG.MAX_DATA_WIDTH'($signed(data[23:0]));
-
-        I2S_WIDTH_32:
-            return CFG.MAX_DATA_WIDTH'($signed(data[31:0]));
-
-        default:
-            return '0;
-    endcase
-endfunction
-
 logic ws_r;      
 logic [DATA_BIT_W-1:0] data_width;
 logic [DATA_BIT_W-2:0] bit_cnt;  

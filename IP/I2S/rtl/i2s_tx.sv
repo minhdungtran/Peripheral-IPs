@@ -25,26 +25,6 @@ module i2s_tx
 //--------------------------------------
 // Data handling
 //--------------------------------------
-function automatic logic [CFG.MAX_DATA_WIDTH-1:0]
-align_sample(
-    input logic [CFG.MAX_DATA_WIDTH-1:0] data,
-    input i2s_width_t width
-);
-    case (width)
-        I2S_WIDTH_16:
-            return data << (CFG.MAX_DATA_WIDTH - 16);
-
-        I2S_WIDTH_24:
-            return data << (CFG.MAX_DATA_WIDTH - 24);
-
-        I2S_WIDTH_32:
-            return data << (CFG.MAX_DATA_WIDTH - 32);
-
-        default:
-            return '0;
-    endcase
-endfunction
-
 logic [CFG.MAX_DATA_WIDTH-1:0] ld_r;
 logic [CFG.MAX_DATA_WIDTH-1:0] rd_r;
 
